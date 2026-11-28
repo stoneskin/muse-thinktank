@@ -139,6 +139,60 @@ class TestHealthCheck(unittest.TestCase):
         self.assertEqual(m.call_count, 1)
         self.assertEqual(details[0]["attempts"], 1)
 
+    def test_length_escalates_tokens_then_recovers(self):
+        # v0.19 (2026-11-28): gpt-5 starved on the 50-token ping -- the
+        # health check now climbs 50 -> 500 -> 5000 instead of retrying
+        # the same starved budget three times.
+        with mock.patch("tt.transport.chat",
+                        side_effect=[_chat_result("", finish_reason="length"),
+                                     _chat_result("ok")]) as m:
+            alive, spent, details = health_check(["model-a"], "key")
+        self.assertEqual(alive, ["model-a"])
+        self.assertEqual(m.call_count, 2)
+        self.assertEqual(m.call_args_list[0][0][2], 50)
+        self.assertEqual(m.call_args_list[1][0][2], 500)
+        self.assertEqual(m.call_args_list[0][0][4], 20)
+        self.assertEqual(m.call_args_list[1][0][4], 30)
+        self.assertEqual(details[0]["attempts"], 2)
+        self.assertEqual(details[0]["tokens"], 500)
+        self.assertTrue(details[0]["ok"])
+
+    def test_length_climbs_to_top_rung_then_recovers(self):
+        with mock.patch("tt.transport.chat",
+                        side_effect=[_chat_result("", finish_reason="length"),
+                                     _chat_result("", finish_reason="length"),
+                                     _chat_result("ok")]) as m:
+            alive, _, details = health_check(["model-a"], "key")
+        self.assertEqual(alive, ["model-a"])
+        self.assertEqual(m.call_count, 3)
+        self.assertEqual([c[0][2] for c in m.call_args_list],
+                         [50, 500, 5000])
+        self.assertEqual([c[0][4] for c in m.call_args_list],
+                         [20, 30, 60])
+        self.assertEqual(details[0]["tokens"], 5000)
+
+    def test_length_at_top_rung_drops_after_all_attempts(self):
+        with mock.patch("tt.transport.chat",
+                        return_value=_chat_result("", finish_reason="length")) as m:
+            alive, _, details = health_check(["model-a"], "key")
+        self.assertEqual(alive, [])
+        self.assertEqual(m.call_count, 3)
+        self.assertEqual(details[0]["finish_reason"], "length")
+        self.assertEqual(details[0]["tokens"], 5000)
+        self.assertFalse(details[0]["ok"])
+
+    def test_transient_error_does_not_climb_ladder(self):
+        # A 500 is not length: it retries the same rung, not 10x tokens.
+        with mock.patch("tt.transport.chat",
+                        side_effect=[_chat_result(error="HTTP 500: boom",
+                                                  finish_reason=""),
+                                     _chat_result("ok")]) as m:
+            alive, _, details = health_check(["model-a"], "key")
+        self.assertEqual(alive, ["model-a"])
+        self.assertEqual(m.call_count, 2)
+        self.assertEqual([c[0][2] for c in m.call_args_list], [50, 50])
+        self.assertEqual(details[0]["tokens"], 50)
+
     def test_returns_three_tuple(self):
         with mock.patch("tt.transport.chat",
                         return_value=_chat_result("ok")):

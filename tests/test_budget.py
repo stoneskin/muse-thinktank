@@ -159,27 +159,44 @@ class TestKnownPricesAndFloors(unittest.TestCase):
         self.assertEqual(
             load_prices(None)["nvidia/nemotron-3-super-120b-a12b"],
             {"input": 0.30, "output": 2.40})
+        # 2026-11-28: standard-tier preset models ship a durable price
+        # so a run naming one never fail-closes for a missing table.
+        self.assertEqual(
+            load_prices(None)["deepseek/deepseek-v4-pro"],
+            {"input": 0.89, "output": 1.5069})
 
     def test_token_floors(self):
-        # 2026-11-07: no per-model floors. The default --max-tokens is
-        # 10000, so the floors table is empty; a requested cap passes
-        # through untouched, including for former floor models.
-        self.assertEqual(effective_max_tokens("openai/gpt-5", 800), 800)
+        # v0.20 (2026-11-28): reasoning families get a 25000 floor --
+        # OpenAI recommends reserving >=25k for reasoning + outputs,
+        # and Stone's rule is to complete the work first, never starve
+        # the model to save money. The Nov monthly QA showed
+        # gemini-3.1-pro-preview needs 9,355 completion tokens to
+        # finish; a 10k cap sits on the edge for reasoning models.
+        self.assertEqual(effective_max_tokens("openai/gpt-5", 800), 25000)
         self.assertEqual(
-            effective_max_tokens("openai/gpt-5-mini", 800), 800)
+            effective_max_tokens("openai/gpt-5-mini", 800), 25000)
+        self.assertEqual(effective_max_tokens("x-ai/grok-4.7", 800), 25000)
+        self.assertEqual(
+            effective_max_tokens("google/gemini-3.1-pro-preview", 10000),
+            25000)
+        self.assertEqual(
+            effective_max_tokens("deepseek/deepseek-v4-pro", 800), 25000)
+        self.assertEqual(
+            effective_max_tokens("minimax/minimax-m3.1-flash", 800), 25000)
+        # No floor for non-reasoning families: cap passes through.
         self.assertEqual(
             effective_max_tokens("anthropic/claude-sonnet-4", 800), 800)
         self.assertEqual(
             effective_max_tokens("google/gemini-3-flash-preview", 800), 800)
         self.assertEqual(effective_max_tokens("some/other-model", 800), 800)
-        # A requested cap above the default is kept.
-        self.assertEqual(effective_max_tokens("openai/gpt-5", 9000), 9000)
+        # A requested cap above the floor is kept.
+        self.assertEqual(effective_max_tokens("openai/gpt-5", 30000), 30000)
 
     def test_synth_cap_floor(self):
         self.assertEqual(synth_cap("some/model", 800), 4000)
-        # No gpt-5 floor any more: the synth floor (4000) is the only
-        # raise for a low requested cap.
-        self.assertEqual(synth_cap("openai/gpt-5", 800), 4000)
+        # v0.20: gpt-5 has a 25000 floor, so the synth floor (4000) is
+        # no longer the binding raise for it.
+        self.assertEqual(synth_cap("openai/gpt-5", 800), 25000)
         self.assertEqual(synth_cap("some/model", 5000), 5000)
 
     def test_prompt_chars_counted_in_cost(self):
@@ -196,10 +213,10 @@ class TestKnownPricesAndFloors(unittest.TestCase):
         self.assertEqual(
             completion_cap(["a/model"], ["j/model"], "s/model", 500),
             1500 + 1800 + 4000)
-        # No panel floor any more: gpt-5 behaves like any model.
+        # v0.20: gpt-5 carries a 25000 floor, so the panel term is 3x25000.
         self.assertEqual(
             completion_cap(["openai/gpt-5"], ["j/model"], "s/model", 500),
-            1500 + 1800 + 4000)
+            75000 + 1800 + 4000)
 
 
 if __name__ == "__main__":

@@ -1,17 +1,17 @@
 # AI 智囊团调度台（muse-thinktank）— 设计文档 v0.1
 
 - 状态：**开工**（2026-10-11；前身是同日凌晨的 IDEA 记录）
-- 一句话：不做手机 App，做一个**Muse能用的软件**——Stone 在聊天里提问，Muse用他的 OpenRouter key 并行问 N 个模型（可多轮辩论），judge + synth 后把结论交回来。Muse帮他管理、总结这些 AI 智囊团。
+- 一句话：不做手机 App，做一个**小沐能用的软件**——Stone 在聊天里提问，小沐用他的 OpenRouter key 并行问 N 个模型（可多轮辩论），judge + synth 后把结论交回来。小沐帮他管理、总结这些 AI 智囊团。
 
 ## 1. 背景：为什么做、为什么可行
 
-1. **客户端已经存在**：就是现在跟Muse聊天的界面（App / WhatsApp）。手机 App 最难的 UI、推送、上架全都不需要——手机上直接就能测。
-2. **调度者已经存在**：Muse有 subagent 并行、shell、定时任务。fan-out / fan-in 是现成的能力。
+1. **客户端已经存在**：就是现在跟小沐聊天的界面（App / WhatsApp）。手机 App 最难的 UI、推送、上架全都不需要——手机上直接就能测。
+2. **调度者已经存在**：小沐有 subagent 并行、shell、定时任务。fan-out / fan-in 是现成的能力。
 3. **缺的只是薄薄一层**：`thinktank.py`（fan-out → 可选对抗轮 → judge → synth → 成本小结）+ skill（触发词、路由规则、预算）+ OpenRouter key（已配好，走 Secure Vault，不进 git、不打印）。
 
 ## 2. 工作模式
 
-### 2.1 两档模式（Stone 2026-10-11 提议，待拍板）
+### 2.1 两档模式（Stone 2026-10-11 提议，2026-10-13 拍板）
 
 - **标准模式（正常）**：并行 + judge（+synth），单轮。默认模式，免费模型。
 - **深度模式（高级）**：red-team 对抗评审。实现为"标准模式 + 对抗轮"——拿标准模式的 winner 当初稿，派异构 critics 挑刺（逻辑/合规、成本/数学、策略分工），judge 终审（带严重性分级）。不是两套 pipeline，是一套 pipeline 的可选第二轮。
@@ -19,7 +19,7 @@
 ### 2.2 触发规则（Stone 2026-10-11 补充）
 
 - Stone 说"上智囊团/议一议"就用 think-tank 模式。
-- Muse觉得某问题值得多模型会诊时，**主动问一句**再跑——不擅自跑（一次几分钟 + 注意力成本）。
+- 小沐觉得某问题值得多模型会诊时，**主动问一句**再跑——不擅自跑（一次几分钟 + 注意力成本）。
 
 ### 2.3 Judge 的三项权力（Stone 2026-10-11 补充）
 
@@ -27,17 +27,11 @@
 2. **噪音过滤**：critics 的挑刺按严重性分级（critical/major/minor/nitpick），nitpick 在终审前过滤，只把真问题摆出来。
 3. **人终审**：重要事项 judge 只做分析和噪音过滤，把干净候选 + 分歧点摆出来，**Stone 亲自裁**（对应 opencode-fuse §6.3 的 `--show-all` 用户选择模式）。
 
-**v0.6（2026-10-13，Stone 批准）**：judge 容错两层——① 宽容层：枚举大小写不敏感、数字字符串转 int、confidence 缺失默认 medium（不碰语义）；② repair-retry：contract violation 后把具体报错喂回去让模型自修格式，最多 1 次，还不行就 escalate。fail-closed 还在，只是从"一次不过就判死"变成"给一次改错机会"。budget 按 2x judge 成本估算。
-
-**v0.6.1（2026-10-13）**：judge 输入截断——panel 答案太长（9k+ tokens）时 judge 会丢"JSON only"指令（sonnet-5.5 和 minimax 双双零 JSON 输出）。喂给 judge 的每答案截断到 4000 字符。另：repair 加语义漂移检测（winner/verdict 被改则弃用）。panel 侧加软约束：PANEL_SYSTEM 要求 300-600 词（源头控制，judge 截断为兜底）。
-
-**v0.7（2026-10-13）**：judge 黑名单——`tt/members.py` 跟踪 `judge_fail`（contract violation/空输出），连续 2 次失败进黑名单，下次指定时 WARNING 提示换 judge。成功则清零。minimax-m3 已三次掉链，触发黑名单。**v0.7.1**：黑名单 24 小时冷却自动解禁（熔断器模式）；backup 健康检查最多 3 轮，防止超长 backup 列表烧预算。
-
 ## 3. 运行规则
 
 ### 3.1 升级规则：免费 → 付费（Stone 2026-10-11 立）
 
-- 免费模型结果不满意（空返回、低质量、分歧无解）→ Muse**主动提醒**并**跟他确认**是否上更好更可靠的付费模型，**绝不自动转付费**。
+- 免费模型结果不满意（空返回、低质量、分歧无解）→ 小沐**主动提醒**并**跟他确认**是否上更好更可靠的付费模型，**绝不自动转付费**。
 - 建议时带上预估费用和当前余额（2026-10-11：总额 $31，已用 $22.72，剩约 $8.3——余额不多，优先单次 premium 调用而非整 panel 付费）。
 - 语义与 opencode-fuse 的 `/better` 升档一致：免费搞不定 → 问一句 → 花钱买更好的。
 
@@ -50,9 +44,10 @@
 ### 3.3 token 策略（Stone 2026-10-11 补充）
 
 - 智囊团 panel 默认免费模型；免费池每天 08:00（美东）自动扫描保鲜（cron: `openrouter-free-models-daily-scan`），名单有实质变化才打扰。
-- **Muse可用免费模型省 token**：机械性/草稿性工作（摘要、提取、格式化、初稿、批量分类）Muse可以用免费模型先干；涉及判断、决策、终审和直接给 Stone 的结论，仍由Muse自己来。免费模型的输出Muse负责验——省 token 不省质量责任。
+- **小沐可用免费模型省 token**：机械性/草稿性工作（摘要、提取、格式化、初稿、批量分类）小沐可以用免费模型先干；涉及判断、决策、终审和直接给 Stone 的结论，仍由小沐自己来。免费模型的输出小沐负责验——省 token 不省质量责任。
 - `:free` 后缀 fail-closed：缺失后缀视为失败，绝不静默走付费版（FreeToken-Bots 的教训）；池空就报空池。
-- **token 默认（2026-11-07）**：`--max-tokens` 默认 10000，不再逐模型设定下限（v0.18 的 per-family 表已删：800 的默认值才是饿死推理模型的原因，不是缺一张表）。只有实测需要超过 10000 的模型才进 `TOKEN_FLOORS` 例外表；synth 另有 4000 下限。推理模型先烧 hidden reasoning 再出正文（2026-10-23 实测）。
+- **token 默认（2026-11-07，2026-11-28 两次修正）**：`--max-tokens` 默认 10000；推理家族另有 `TOKEN_FLOORS` 例外表——v0.19（2026-11-28 每月质检 fail-closed）恢复为 16000，v0.20 同日再提到 25000（OpenAI 建议推理+输出至少留 25k；Stone 定：先做完工作，不为省钱饿死模型）。推理 effort 按各模型 OpenRouter 默认钉死（deepseek 只认 high，medium 无效），推理另有 `reasoning.max_tokens` 显式封顶、留 5000 token 给可见答案。推理模型先烧 hidden reasoning 再出正文（2026-10-23 实测）。
+- **panel 流式 + 软截止（v0.20，2026-11-28）**：panel 走 `stream:true`，TTFT 120 秒、chunk 间 idle 60 秒、总兜底 = panel timeout；240 秒软截止、quorum ≥2 就进 judge/synth，被排除的 panel 记进 verdict 元数据；超时或 `finish_reason=length` 同档替补顶一次，length 绝不同模型重跑。Panel 只写紧凑结构化答案（verdict + 带引文的关键主张 + 置信度），长文只由 synth 写。
 
 ## 4. 模型能力档案（Stone 2026-10-11 要求）
 
@@ -66,25 +61,25 @@
 2. **成本按轮数放大**：每加一轮辩论，token 翻倍。预算熔断必须有。
 3. **模型同质化**：都问同一类模型，盲点是重叠的。异构阵容 + 对抗角色（D10 Red Team）才有意义；否则不如单问一个最好的。
 4. **免费模型不稳定**：429、空返回、无公告下架（如 space-bunny-alpha，2026-10-11 前已从 OpenRouter 下架）都是常态——免费池雷达和 fail-closed 是刚需，不是点缀。
-5. **别过度建设**：80% 是Muse本来就能做的事，"软件"只是把多轮辩论和成本账做规整。先别写大系统。
+5. **别过度建设**：80% 是小沐本来就能做的事，"软件"只是把多轮辩论和成本账做规整。先别写大系统。
 
 ## 6. 与现有项目的关系
 
-- opencode-fuse = opencode 内嵌版 panel；这个 = Muse托管版。judge/synth 设计互通，dogfood。
-- Gemini 调研的 Multi / Suprmind = "别人替你管智囊团"；这个思路 = "让Muse替你管"——少了 App 那层，多了一个知根知底的人。
+- opencode-fuse = opencode 内嵌版 panel；这个 = 小沐托管版。judge/synth 设计互通，dogfood。
+- Gemini 调研的 Multi / Suprmind = "别人替你管智囊团"；这个思路 = "让小沐替你管"——少了 App 那层，多了一个知根知底的人。
 
 ## 7. 里程碑
 
 - **M0** ✅（2026-10-11）：repo + 设计文档 v0.1 + 免费池扫描（cron 已设）。
-- **M1**（进行中）：`thinktank.py` v0.1——panel → judge → synth，进展汇报、预算熔断、fail-closed；手机可测（Stone 直接在聊天里说"上智囊团"）。
-- **M2**：red-team 对抗轮（标准模式 + 对抗轮，§2.1）。
-- **M3**：能力档案自动化（probe → 建档 → 阵容推荐）。
+- **M1** ✅（2026-10-11）：`thinktank.py` v0.1——panel → judge → synth，进展汇报、预算熔断、fail-closed。
+- **M2** ✅（2026-10-11）：red-team 对抗轮（标准模式 + 对抗轮，§2.1）。
+- **M3** ✅（2026-10-11 起持续）：能力档案（`docs/model-profiles.md` 人工维护 → `capability-scores.json` 生成 → `--capability-scores` 读入）。
 
 ## 8. 验证记录
 
 - 2026-10-11：3 个免费模型（NVIDIA Nemotron-120B、Dots-3、Cohere North）panel + judge，问 D10（先做 M2 还是直接上 red-team），三家一致：先做 M2 独立并行+judge；Cohere 的独特见解：red-team 只值得用在安全关键/高价值代码。pipeline 跑通，成本 $0。
 
-## 9. 模型评测计划（Stone 2026-10-11 布置，待排期）
+## 9. 模型评测计划（Stone 2026-10-11 布置，已执行多批）
 
 - **目标**：把档案里"未实测"的模型全部实测一遍，外加 2–3 个不同价位的付费模型，补全"适合干什么、能不能干活"。
 - **时机**：有空时做，等额度 reset 后再跑；分批跑，避开 429，不要一次硬刚。
@@ -137,18 +132,26 @@
 
 三件全部落地（`thinktank.py`，纯标准库）：
 
-1. **触发零轮次**：`--estimate` 不调 API 直接打印运行预估（调用次数、completion token 上限、费用上限、耗时），Muse贴出预估、Stone 回"去/改"即确认。聊天侧规则同步更新：不再是"先问一句"，而是"预估附首条"。
+1. **触发零轮次**：`--estimate` 不调 API 直接打印运行预估（调用次数、completion token 上限、费用上限、耗时），小沐贴出预估、Stone 回"去/改"即确认。聊天侧规则同步更新：不再是"先问一句"，而是"预估附首条"。
 2. **Judge 结构化契约**：judge 必须返回 per-answer `decisions`（`verdict: accept|reject|escalate` + `severity: critical|major|minor|nitpick` + `evidence`）；代码层 `validate_judge` 严格校验，不合规 = judge 失败 → 降级人终审（fail-open）；`escalate` 自动转人终审；synth 前过滤 `nitpick`；旧格式兼容转换。2026-10-11 实测 cohere 一次输出合规 JSON 并正确拒掉答非所问。
 3. **最坏路径封顶价 + 健康检测**：启动前算最坏路径费用——付费模型缺价格表（`--prices`）或超 `--budget` 直接拒绝启动（exit 2/3），免费模式费用恒 $0；panel 前对每模型轻量 ping（max_tokens=50，太小会误杀），死的本轮剔除，全死则 fail-closed。
 
-实现中学到的 quirk：cohere 在 `max_tokens≤20` 时直接 `finish_reason=length` 返回空——health ping 必须 ≥50（已记入模型档案）。
+实现中学到的 quirk：cohere 在 `max_tokens≤20` 时直接 `finish_reason=length` 返回空——health ping 必须 ≥50（已记入模型档案）。2026-11-28 改为 50→500→5000 三档阶梯（gpt-5 在 50 档饿死，500 档才通过；PR #43）。
 
 ## 12. v0.3 实现（Stone 2026-10-11 拍板，当天实现+验证）
 
 1. **双 judge 交叉验证**（`--judge-model2`）：两个异构 judge 并行打分，winner 一致才自动通过，否则转人终审。
-2. **动态成员选择**（`--member-state`/`--capability-scores`）：schedule_score = capability × availability；availability 基于滑动窗口成功率 × 温和延迟惩罚（`1/(1+lat/120)`）。
+2. **动态成员选择**（`--member-state`/`--capability-scores`）：schedule_score = capability × availability；availability 基于滑动窗口成功率 × 宽松延迟惩罚（`1/(1+lat/300)`，2026-10-14 从 /120 放宽：慢没关系，有结果就行）。
 3. **实时数据注入**（`--context-data`）：Muse 先搜实时数据生成 JSON，panel 用注入数字而非训练记忆。system prompt 声明知识截止、禁编造数字。
 4. **分歧熵脚手架**：每轮计算 disagreement entropy，为未来多轮收敛铺路。
+
+## 12b. v0.4–v0.9 增量（2026-10-11～10-13）
+
+- **v0.4**：judge/panel 重叠 fail-closed（`--allow-judge-overlap` 例外）；`--pr-diff` 只认 GitHub PR URL；budget headroom（`--budget-headroom` 默认 1.1）。
+- **v0.5**：`--priors`（LMArena + OpenRouter 公开 benchmark 先验）；`--backup-models` + `--min-panel`；red-team 模式（`--red-team`/`--critic-models`）。
+- **v0.6–v0.9**：判官容错 → judge 黑名单 → chunking（大输入切块）→ 骨架常驻。
+- **v0.10**（2026-10-14，PR #13）：review-upgrade——context-data 缺失/读不懂/空 → exit 2 abort；注入 <500 字符告警；panel 答案 <200 字符或无句读告警；`--practitioner`（可行性顾问，无否决权）；Template G（Diagnose → Prescribe 两次独立调用）。
+- **v0.11**（2026-10-14，PR #14）：Run Record——`--record PATH` 写版本化 JSON（问题/context 哈希/facts/每阶段输出/模型/费用/verdict）；`--replay PATH` 离线验证 + 摘要，零 API 调用，篡改 fail-closed；密钥自动脱敏。
 
 ## 13. 智囊团评审框架（Stone 2026-10-12 定）
 
@@ -160,107 +163,30 @@
    - 老鸟钩子：技术亮点讲清楚了吗？有什么值得 star/PR 的点被埋没了？
    - 准确性：有没有夸大、过时或与代码不符的描述？
    - 推广性：有没有一句能拿去发 Twitter/HN 的 slogan？
-3. **执行**：2-3 家模型并行评审 → 双 judge 挑出最有价值的 3-5 条 → 人（Stone/Muse）拍板采纳。
+3. **执行**：2-3 家模型并行评审 → 双 judge 挑出最有价值的 3-5 条 → 人（Stone/小沐）拍板采纳。
 4. **记录**：评审结论记入本节附录，标注日期与版本。
 5. **豁免**：紧急修复可先合并后补评审，但必须在 24h 内补。
 
 ### 附录：评审记录
 - 2026-10-12：README 写作评审（ultra-550b + super-120b）。结论：6 节结构（Hero/快跑/架构/对比表/进阶/贡献）；小白三手法（一键 demo、对比表、init 向导）；老鸟三钩子（双 judge、--context-data、fail-open）；slogan："One prompt, a council of models, zero hallucinations."
+- 2026-10-14：PR #14（Run Record）两轮评审。Template G 首秀：Phase 1（nemotron 双 panel + gemini-flash judge，$0.0088）抓 6 个问题（3 major：脱敏漏网/哈希浮点非确定/只存 hash 不存 facts）；Phase 2 开处方修 4 项；第二轮（gemini-flash + cohere panel + sonnet-5.5 judge，$0.0334）再抓 3 点，验证后 1 真修（哈希按 schema_version 分支）。发现流程 bug：Phase 2 漏开 [#6] 处方，judge gate 未代码化（SOP-2 已写未实现）。
 
-## 14. Validator 层与评测 Harness 排查清单（Stone 2026-10-13 定，design 先行）
+## 14. Roadmap（Stone 2026-10-14 批准排序）
 
-背景：v3.1 评测实跑验证确认，12 家里 9 家出现"代码对、粘贴输出与实跑不符"（ultra-550b 惯犯×2）。"Benchmark 测的是模型+Harness"——harness 必须自己验证数字，不能信模型贴的。
-
-### 14.1 Validator 层（待实现，先定设计）
-
-**智囊团评审（2026-10-13 快问，ultra-550b + dots-3，judge gemini-3-flash）**：设计意图通过，但挑出三个真 hole → 本节已按评审意见改 v2。
-
-1. **触发条件**：panel/judge 回答同时含代码块 **且** 含"运行输出"/数字结论声明时触发。
-2. **分两期**（评审建议的简化方案）：
-   - **Phase 1（先做）**：格式校验 + 定向抽检。不建全量沙箱——先查输出格式是否合规（JSON/表格/数字结构），不合规标可疑；只对可疑样本 + 已知惯犯（fabrication 黑旗模型）做沙箱实跑或人工抽检。省 infra 成本，误报少。
-   - **Phase 2（后做）**：全量沙箱 diff，解决下面三个 hole 后再上。
-3. **三个 hole 的解法（Phase 2 前提）**：
-   - **映射歧义**：约定配对格式（代码块后紧跟 output 块，或显式编号）；配对不上 → 记 `unverifiable`（待人工），**不记** fabrication。
-   - **环境一致性**：沙箱 pin 死 Python + numpy/pandas/scipy 版本；diff 前归一化非确定字段（时间戳、内存地址）；数字比对用容差（1e-6）不用文本精确匹配；随机性代码要求 seed 或跑 3 次取众数。
-   - **标签三档**：`verified`（一致）/ `needs-review`（环境/映射问题，待人工）/ `fabrication`（明确编造，如数字与代码逻辑不可能得出）。二元标签太武断，三档防噪声污染档案。
-4. **记分**：fabrication 接入模型档案可靠性维度（v3.1 已有黑旗记录：ultra-550b×2、v4-pro、opus-4.6、gemini、cohere、minimax、v3.2、llama、dots-3 各×1；干净：sonnet-5.5、gpt-5-mini）。
-5. **Harness 设计原则**：一次写好、永久生效——validator 是机制不是 prompt，不随模型换而失效。
-
-**实现状态（2026-10-13）**：Phase 1 已实现 → `tt/validator.py`（CLI：`python3 -m tt.validator --file <md> --model <id> [--force]`）。
-v3.1 S6 实测：ultra-550b/v4-pro 的 fabrication 正确检出；sonnet（表格格式）→ format-ok；gpt-5-mini（散文格式）→ unverifiable。
-thinktank.py 运行时接入为 Phase 2，本期不做。
-
-### 14.2 评测 Harness 排查清单（跑分前必过）
-
-模型分数异常时，**先查外壳再下模型结论**：
-
-1. **token 上限**：按模型家族×题型设（GPT-5-mini 长任务 7000、Claude 4000–6000、默认 4500）；截断= harness 问题，重跑再判分（sonnet-5.5 v3 11.0→v3.1 20.0 就是注脚）。
-2. **prompt 格式**：题目 ID 与 batch 文件一致（launcher 启动时 assert，禁用 sed 链改脚本）。
-3. **解析逻辑**：输出解析、文件命名、CSV 列名等有无 bug（如 v3 S6 文件名存错导致 0 分类问题）。
-
-本节为设计先行：实现（validator 代码 + eval 流程接入）待 Stone 看过 design 后再动工。
-
-**v0.9（2026-10-13）**：四步流水线（骨架常驻）——解决切块丢上下文：
-1. 骨架提取：tt/skeleton.py 确定性提取函数/类/import 变更（无模型调用）
-2. 依赖分组：（TODO）AST 找签名变更及其调用者
-3. 局部审查：每块输入 = 全局骨架 + 当前 diff
-4. 全局一致性校验：只查接口，不看实现
-
-## 15. 大 diff 评审的四步流水线（v0.9，2026-10-13）
-
-**问题**：25KB diff 一次性给模型，judge 要处理 19k tokens，弱模型频繁失败。切块后任务变小但丢跨文件上下文。
-
-**解法**：模仿人类 reviewer——"骨架常驻，细节按需加载"。
-
-### 步骤 1：骨架提取（tt/skeleton.py）
-- 确定性提取（正则，无模型调用）：每文件的函数/类增删、import 增删
-- 输出：结构化骨架，通常几千 tokens
-- 代价：零 API 调用
-
-### 步骤 2：依赖分组（TODO）
-- 用 AST 找出"签名变了的定义"及其直接调用者，放同一组
-- 局限：核心 API 大改时退化，需 fallback 到步骤 1+3+4
-
-### 步骤 3：局部审查
-- 输入：**全局骨架 + 当前文件的完整 diff**
-- 输出：局部 bug + 标 `needs_cross_check` 的疑似跨文件问题
-- 每块 ~3k tokens，模型稳定完成
-- 实现状态：串行（每块用 `models[0]`），并行为 TODO（v0.9.1）
-
-### 步骤 4：全局一致性校验
-- 输入：所有骨架 + 所有 `needs_cross_check`
-- 只查：接口不匹配、调用链断裂、类型不一致
-- 不看实现细节
-
-### 实现状态（2026-10-13）
-- ✅ 步骤 1（骨架提取）：已实现，`tt/skeleton.py`
-- ⏳ 步骤 2（依赖分组）：TODO，需 AST
-- ✅ 步骤 3（局部审查）：已实现，串行；并行 TODO
-- ✅ 步骤 4（全局一致性校验）：已实现，`synth` 汇总时执行
-
-### 触发条件
-`--pr-diff` 且 diff > `--chunk-tokens` × 2（默认 6k tokens）时自动启用。
-`--chunk-tokens 0` 可禁用。
-
-### 与 v0.8 的区别
-v0.8 是裸切块（无全局视野）。v0.9 每块都带全局骨架，跨文件问题可见。
-
-## 16. Roadmap（Stone 2026-10-14 批准排序）
-
-改进清单 13 项 + auto-skill，按此顺序：
+改进清单 13 项（`thinktank-improvement-checklist.md`）+ auto-skill，按此顺序：
 
 **Phase 0 — 先行（auto-skill 之前）**
-- [x] **Run Record（1）**（2026-10-14 merged）：每次运行生成版本化 JSON（输入、模型、输出、费用、错误），`--record`/`--replay`。纯加法，1-2 天。理由：auto-skill 的 skill 匹配/依赖解析是黑盒决策，没有轨迹可查，debug 靠猜。
+- [x] **Run Record（1）**（2026-10-14 merged，PR #14）：每次运行生成版本化 JSON（输入、模型、输出、费用、错误），`--record`/`--replay`。纯加法，1-2 天。理由：auto-skill 的 skill 匹配/依赖解析是黑盒决策，没有轨迹可查，debug 靠猜。
 
 **Phase 1 — auto-skill**
-- [x] **Auto-skill Layer 0 + 3 seed skill（0）**（2026-10-14 merged）：manifest 标准 + 股票/code review/写作。Domain pack（6）并入此处，不单独排期。
+- [x] **Auto-skill Layer 0 + 3 seed skill（0）**（2026-10-14 merged，PR #15）：manifest 标准 + 股票/code review/写作。详见 `auto-skill-design-v0.3.md`。Domain pack（6）并入此处，不单独排期。
 
 **Phase 2 — 可测量**
-- [x] **Golden cases（3）**（2026-10-14 merged，三轮评审 12 个问题全修）：股票/code review/文档各一组硬案例，离线回归，指标退化非零退出。
+- [x] **Golden cases（3）**（2026-10-14 merged，PR #16，三轮评审 12 个问题全修）：股票/code review/文档各一组硬案例，离线回归，指标退化非零退出。
 - [ ] **Decision Object（12）**：机器可读 JSON 输出（verdict/confidence/disagreements/evidence/actions），复用 Run Record schema。
 
 **Phase 3 — 正确性**
-- [x] **外壳稳定性 v0.16**（2026-10-21，红队评审事故驱动：critics 仅 1/3 可用、截断草案带 high confidence 胜出、降级只埋在日志里）：① 结构化角色（judge/critic/adjudicator）契约失败一次修复重试（第二次调用 token 翻倍，空回复走普通重试）；② critic 补位（备选池未给时按 capability-scores 自动生成）；③ 截断门（胜出答案截断 → 置信度封顶 + 报告明示）；④ completeness 报告头（降级宣告进交付物）；⑤ `scripts/test_stability.py` 故障注入回归。实测：同日 cheap 档实跑，judge 空回复重试恢复、critic 修复恢复、adjudicator 两次不过 → 明示降级原始输出。
+- [x] **外壳稳定性 v0.16**（2026-10-21，Annabelle 红队评审事故驱动：critics 仅 1/3 可用、截断草案带 high confidence 胜出、降级只埋在日志里）：① 结构化角色（judge/critic/adjudicator）契约失败一次修复重试（第二次调用 token 翻倍，空回复走普通重试）；② critic 补位（备选池未给时按 capability-scores 自动生成）；③ 截断门（胜出答案截断 → 置信度封顶 + 报告明示）；④ completeness 报告头（降级宣告进交付物）；⑤ `scripts/test_stability.py` 故障注入回归。实测：同日 cheap 档实跑，judge 空回复重试恢复、critic 修复恢复、adjudicator 两次不过 → 明示降级原始输出。
 - [ ] **角色适配矩阵**（2026-10-21 立项）：选人按角色过滤而非只看总分——用 member-state 按角色（panel/judge/critic/adjudicator）统计契约失败率，多次在某角色掉链的模型自动退出该角色候选（minimax 不进 judge、gpt-5-mini 结构化角色不稳均属此类）。依赖 member-state 数据积累。
 - [ ] **Evidence bundle（8）**：context-data 升级为带 source_id/抓取时间/哈希的证据包。
 - [ ] **Verification Floor（2）**：工具验证下限（测试/lint/计算/时效），证不出标 unverified。依赖 8。
@@ -291,9 +217,9 @@ v0.8 是裸切块（无全局视野）。v0.9 每块都带全局骨架，跨文�
 - [ ] **PPC 优化 judge prompt**（Propose-Probe-Compose）：在 golden cases 上提议 judge prompt 变体 → 探测行为差异（不需标准答案）→ 合成最优版。替代手调 prompt。
 - [ ] **member-state 升级**：从"记模型分数"扩展到"记 harness 改动效果"——每次调 prompt/阈值/路由，记录效果涨跌，经验沉淀。
 
-## 15. v0.18 Harness hardening（2026-10-27）
+## 15. v0.18 Harness hardening（2026-10-27，Stone 拍板"快修复"）
 
-背景：10/23 一轮评审 panel 塌方记的三项账（panel 空回复重试、按模型族设 token 下限、estimate 计入 context）一直没落地；10/27 早一轮实跑又复现三病，还添了两个新病（付费版进 free 档后价格表缺口、synth 截断）。五项同批修，单点真相都在 `tt/budget.py`（价格+下限+预算公式）与 `tt/transport.py`（重试），estimate 与执行同口径，改一处两边一起变：
+背景：10/23 WorkBuddy 评审 panel 塌方记的三项账（panel 空回复重试、按模型族设 token 下限、estimate 计入 context）一直没落地；10/27 早 AVGO 轮又复现三病，还添了两个新病（付费版进 free 档后价格表缺口、synth 截断）。五项同批修，单点真相都在 `tt/budget.py`（价格+下限+预算公式）与 `tt/transport.py`（重试），estimate 与执行同口径，改一处两边一起变：
 
 1. **health check 重试**：瞬时失败（空返回、网络错、429/5xx）最多 3 次、1s/2s 退避；401/403/404 永久错不重试。重试次数记进 runlog（`attempts`）。
 2. **默认价格表**（`KNOWN_PRICES`）：preset 自带的付费模型自带价，`--prices` 显式项优先；`worst_case_cost` 自己合并，不再依赖调用方先过 `load_prices`。
@@ -301,4 +227,4 @@ v0.8 是裸切块（无全局视野）。v0.9 每块都带全局骨架，跨文�
 4. **panel 重试**（`panel_call`）：judge/critic 早有的一次修复重试，panel 补上——空/错/截断（`finish_reason=length`）时 token 翻倍重跑一次；两次都败且首轮有残文时留残文（自由文本残文优于空位，judge 的结构化角色仍按两败出局）。
 5. **estimate 计入 context + synth 下限**：`prompt_chars`（问题 + context 文件）进预算公式；panel 最坏按首轮 + 翻倍重试计（3 倍 cap，与 judge 的 x2 对齐）；synth 上限 `max(4000, 下限)`，与 estimate 的 `completion_cap` 同一函数。
 
-验证：91 单测 + stability 全过；实跑 free 档一轮——health check 当场重试救回一个 panel 模型，panel 2/2、judge、synth 全通，花费 $0.0001，runlog 落盘。
+验证：92 单测 + stability 全过；实跑 free 档一轮——health check 当场重试救回 dots-3（`retry 1/2`），panel 2/2、judge、synth 全通，花费 $0.0001，runlog 落盘。

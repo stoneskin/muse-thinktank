@@ -9,13 +9,16 @@ import concurrent.futures as cf
 import json
 import os
 import sys
+import threading
 import time
 
 # tt/ package lives alongside this file
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from tt.util import log
-from tt.transport import api_key, chat, health_check, free_ids, resolve_free, fetch_pr_diff
+from tt.transport import (api_key, chat, chat_stream, health_check,
+                          free_ids, resolve_free, fetch_pr_diff,
+                          reasoning_params)
 from tt.contracts import (
     extract_json, validate_judge, normalize_judge, judge_needs_human,
     judges_agree, disagreement_entropy,
@@ -71,6 +74,118 @@ TIER_PRESETS = {
         "note": "~$0.50-1.00/run; top panel, best judge (quant 20.0)",
     },
 }
+
+
+TIER_ORDER = ["premium", "standard", "cheap", "free"]
+
+
+# v0.20: soft deadline for the panel fan-out (llm-council tiered
+# deadlines, 2026-11-28 research). If min_panel answers are in by
+# this time, proceed with those and exclude the stragglers instead of
+# burning the hard deadline + a retry round on the slowest panelist.
+# The quorum is min_panel, not a hardcoded 2 -- a run that asked for
+# all 3 still waits for all 3.
+PANEL_SOFT_DEADLINE_SECS = 240
+
+
+def soft_deadline_decision(n_done, n_total, min_panel):
+    """'proceed' when the quorum (min_panel) is met at the soft
+    deadline, else 'wait' for the hard deadline. Pure function, so the
+    quorum rule is unit-testable without running a panel."""
+    return "proceed" if n_done >= min_panel else "wait"
+
+
+def slots_needing_backup(answers):
+    """Failed panel slots a same-tier backup should fill once: timeout
+    failures and length (reasoning-cap starvation) failures. A slot
+    that failed any other way already had its retry inside panel_call;
+    a soft-deadline exclusion is a choice, not a failure, and is never
+    backfilled. Pure function, unit-testable."""
+    out = []
+    for a in answers:
+        if a.get("ok") or a.get("excluded"):
+            continue
+        if a.get("finish_reason") == "length" or a.get("timeout_failure"):
+            out.append(a)
+    return out
+
+
+def _is_reasoning_400(error):
+    """True when an HTTP 400 names reasoning -- the router rejected the
+    reasoning params, so panel_call degrades them and retries instead
+    of failing the panel on a param the model never accepted."""
+    e = error or ""
+    return "HTTP 400" in e and "reasoning" in e.lower()
+
+
+def panel_entry_instrumentation(r):
+    """Instrumentation fields for a panel answer entry, from a
+    panel_call/chat result dict (or None/a partial dict for a slot
+    that never ran). Keys are always present so the runlog and the
+    tests can rely on the shape."""
+    r = r or {}
+    sent = r.get("reasoning_sent") or {}
+    return {
+        "send_ts": r.get("send_ts"),
+        "first_byte_ts": r.get("first_byte_ts"),
+        "last_chunk_ts": r.get("last_chunk_ts"),
+        "reasoning_tokens": r.get("reasoning_tokens"),
+        "visible_tokens": r.get("visible_tokens"),
+        "error_type": r.get("error_type"),
+        "effort": sent.get("effort"),
+        "reasoning_max_tokens": sent.get("max_tokens"),
+        "verbosity": r.get("verbosity_sent"),
+        "completion_cap": r.get("completion_cap"),
+        "streamed": bool(r.get("streamed")),
+        "productive": bool(r.get("productive")),
+        "timeout_failure": bool(r.get("timeout_failure")),
+        "excluded": bool(r.get("excluded")),
+    }
+
+
+def _normalize_retry_result(rr, idx, model):
+    """retry_results values are either run_one's (idx, model, r) tuple
+    or a worker-error dict; normalize to (idx, model, r_dict).
+
+    (v0.20 fix: the v0.19 code stored the tuple but read it back as a
+    result dict, so a successful 2x retry would crash on r["cost"] --
+    the retry-success path was never live-tested.)
+    """
+    if isinstance(rr, dict):
+        return idx, model, rr
+    return rr
+
+
+def backup_pool(cap_scores, models, judge_models, tier):
+    """v0.19: ordered backup candidates for a run. Same-tier spares first,
+    then the tier below, then further below, then tiers above, then
+    untiered models; capability score breaks ties inside each band.
+    (2026-11-28: the old pool was raw score order, so a premium run's
+    backups were cheap flash models -- minimax-m3.1-flash scores 1.000
+    -- which truncate on long reviews; a standard-tier backup fits a
+    premium run better.)
+    """
+    in_tier = {}
+    for ti, t in enumerate(TIER_ORDER):
+        for m in TIER_PRESETS.get(t, {}).get("models", []):
+            in_tier[m] = ti
+
+    def rank(m):
+        ti = in_tier.get(m)
+        if ti is None:
+            return 99
+        run_idx = TIER_ORDER.index(tier) if tier in TIER_ORDER else None
+        if run_idx is None:
+            return ti
+        if ti == run_idx:
+            return 0
+        if ti > run_idx:
+            return ti - run_idx
+        return 10 + (run_idx - ti)
+
+    return sorted((m for m in cap_scores
+                   if m not in models and m not in judge_models),
+                  key=lambda m: (rank(m), -cap_scores[m]))
 
 
 def _parse_critic(text):
@@ -166,36 +281,71 @@ def chat_json_repair(model, msgs, parse, max_tokens, temp, timeout, key,
     return None, r2, False, total
 
 
-def panel_call(model, msgs, max_tokens, temp, timeout, key):
-    """v0.18: one panel call with a single retry, mirroring the
-    judge/critic repair-retry (v0.16) that the panel never got.
+def panel_call(model, msgs, max_tokens, temp, timeout, key,
+               progress=None, stop_event=None):
+    """v0.20: streaming panel call with an explicit reasoning budget.
 
-    The first call uses the model family's effective cap. If it comes
-    back unusable (transport error / empty) or truncated
-    (finish_reason=length -- a reasoning model starved by the cap), one
-    retry runs at double tokens. If the retry also fails, the first
-    partial text (when any) is kept: for free-text panel answers a
-    truncated partial beats an empty slot for the judge. Two failures
-    still means out, per the house circuit-breaker rule.
-    Returns the chat() result dict; the caller charges its cost.
+    The first attempt streams (TTFT 120s / idle 60s / total = timeout).
+    Reasoning effort is the model's DEFAULT (never lowered to save
+    money, Stone 2026-11-28); reasoning.max_tokens caps thinking so
+    >= VISIBLE_RESERVE_TOKENS remain for the visible answer, and the
+    total cap is the family's 25k floor (tt/budget.py). verbosity=low
+    is sent only where the model supports it (gpt-5).
+
+    A length failure is NOT retried on the same model (2026-11-28
+    research: at fixed effort the reasoning allowance scales with the
+    cap, so a double-token retry re-starves the answer) -- the caller
+    fills the slot from the same-tier backup pool instead. A partial
+    text on length is still returned: a truncated partial beats an
+    empty slot for the judge. A request-level stream failure (HTTP /
+    network / API error before the first chunk) gets one non-streaming
+    retry; timeouts and cancellations do not -- the model is alive
+    and a second wait buys nothing. A 400 that names reasoning
+    degrades the reasoning params (max_tokens dropped, then effort
+    dropped) and retries, logging each step -- never silently ignored.
+    Two failures still means out, per the house circuit-breaker rule.
+    Returns the chat() result dict plus streamed/productive flags,
+    completion_cap, timeout_failure, and the instrumentation fields;
+    the caller charges its cost.
     """
     cap = effective_max_tokens(model, max_tokens)
-    r = chat(model, msgs, cap, temp, timeout, key)
-    if not r["error"] and r["text"] and not r["truncated"]:
-        return r
-    reason = r["error"] or ("truncated" if r["truncated"] else "empty response")
-    log("panel %s %s (%s) -- one retry at %d tokens"
-        % (model, "truncated" if r["truncated"] else "no usable reply",
-           reason, cap * 2))
-    r2 = chat(model, msgs, cap * 2, temp, timeout, key)
-    if not r2["error"] and r2["text"]:
-        log("panel %s recovered on retry" % model)
-        return r2
-    if r["text"]:
-        log("panel %s retry failed (%s) -- keeping first partial text"
-            % (model, r2["error"] or "empty"))
-        return r
-    return r2
+    effort, rmax, verb = reasoning_params(model, cap)
+    if effort is not None:
+        full = {"effort": effort}
+        if rmax is not None:
+            full["max_tokens"] = rmax
+        variants = [full, {"effort": effort}, None]
+    else:
+        variants = [None]
+    r = None
+    for reasoning in variants:
+        r = chat_stream(model, msgs, cap, temp, timeout, key,
+                        reasoning=reasoning, verbosity=verb,
+                        progress=progress, stop_event=stop_event)
+        if r["error"] is None or r.get("finish_reason") == "length":
+            break
+        if _is_reasoning_400(r["error"]) and reasoning is not variants[-1]:
+            log("panel %s reasoning params rejected (%s) -- degrading "
+                "reasoning and retrying"
+                % (model, (r["error"] or "")[:120]))
+            continue
+        break
+    if r is not None and r["error"] and r.get("fallback_ok"):
+        log("panel %s stream failed (%s) -- one non-streaming retry"
+            % (model, (r["error"] or "")[:120]))
+        r = chat(model, msgs, cap, temp, timeout, key,
+                 reasoning=r.get("reasoning_sent"), verbosity=verb)
+    if r is None:
+        r = {"text": "", "usage": {}, "cost": 0.0,
+             "error": "panel_call: no attempt ran", "elapsed": 0,
+             "truncated": False, "finish_reason": "",
+             "reasoning_tokens": None, "visible_tokens": None,
+             "error_type": None, "reasoning_sent": None,
+             "verbosity_sent": verb, "streamed": False,
+             "productive": False, "fallback_ok": False}
+    r["completion_cap"] = cap
+    r["timeout_failure"] = (r.get("error_type") == "timeout")
+    return r
 
 
 def truncation_gate(judge, ok_answers):
@@ -679,8 +829,15 @@ def main():
                   % missing)
         else:
             print("  cost cap: $%.4f (budget $%.2f)" % (worst, a.budget))
-        worst_secs = a.panel_timeout * 3
-        print("  time: up to ~%.0f min (timeout cap), typically 1-3 min"
+        # v0.20: worst case now includes the soft deadline + one 2x
+        # panel retry round + one backup round (panel hard wait 1x+30s,
+        # retry 2x+30s, backup 1x+30s, judge 1x+30s, synth 1x = 6x+120s).
+        # The soft-deadline path is usually SHORTER (no retry round for
+        # an excluded panel); the retry only runs for panels that were
+        # streaming productively. Typical case still 1-3 min.
+        worst_secs = a.panel_timeout * 6 + 120
+        print("  time: up to ~%.0f min (timeout cap, incl. one 2x panel "
+              "retry round + one backup round), typically 1-3 min"
               % (worst_secs / 60))
         print("Reply go=start, change=adjust models/budget.")
         return 0
@@ -792,10 +949,9 @@ def main():
     # capability scores (top-scored models outside panel/judge). Panel
     # promotion and red-team critic substitution both draw from it, so
     # a run no longer needs a hand-written backup list to have substitutes.
+    # v0.19: order it by tier proximity, not raw score (see backup_pool).
     if not backups and cap_scores:
-        pool = sorted((m for m in cap_scores
-                       if m not in models and m not in judge_models),
-                      key=lambda m: -cap_scores[m])
+        pool = backup_pool(cap_scores, models, judge_models, a.tier)
         backups = pool[:3]
         if backups:
             log("auto-backups from capability scores: %s"
@@ -957,7 +1113,14 @@ def main():
         log("practitioner role: %s (feasibility advisor, no veto)"
             % models[practitioner_idx])
 
-    def run_one(idx, model):
+    # v0.20: per-model progress + stop events for the soft deadline.
+    # panel_call (streaming) updates progress as chunks arrive; the
+    # main thread reads it to tell a productively-streaming panel
+    # (worth a 2x retry) from a stuck one (worth a backup instead).
+    panel_progress = {}
+    panel_stop = {}
+
+    def run_one(idx, model, timeout=None):
         msgs = [{"role": "user", "content": panel_question}]
         sys_prompt = panel_system
         if idx == practitioner_idx:
@@ -965,38 +1128,146 @@ def main():
                 else PRACTITIONER_PREFIX
         if sys_prompt:
             msgs.insert(0, {"role": "system", "content": sys_prompt})
+        prog = {"chunks": 0, "first_byte_ts": None, "last_chunk_ts": None,
+                "productive": False}
+        ev = threading.Event()
+        panel_progress[(idx, model)] = prog
+        panel_stop[(idx, model)] = ev
         r = panel_call(model, msgs,
-                       a.max_tokens, a.temperature, a.panel_timeout, key)
+                       a.max_tokens, a.temperature,
+                       timeout if timeout is not None else a.panel_timeout,
+                       key, progress=prog, stop_event=ev)
         return idx, model, r
 
     # v0.4: global timeout — a stuck panel model can't deadlock the run.
     panel_timeout = a.panel_timeout + 30
+    retry_timeout = a.panel_timeout * 2
+    excluded = set()
+    retried = set()
     with cf.ThreadPoolExecutor(max_workers=len(models)) as ex:
         futs = {ex.submit(run_one, i, m): (i, m)
                 for i, m in enumerate(models)}
-        done_futs, pending = cf.wait(futs, timeout=panel_timeout,
+        # v0.20: soft deadline with quorum (llm-council tiered
+        # deadlines, 2026-11-28 research). If min_panel answers are
+        # in by 240s, proceed with those and exclude the stragglers
+        # instead of burning the hard deadline + a retry round on the
+        # slowest panelist. The excluded panels are recorded in the
+        # answers (error soft-deadline) and the completeness line.
+        done_futs, pending = cf.wait(futs, timeout=PANEL_SOFT_DEADLINE_SECS,
                                      return_when=cf.ALL_COMPLETED)
+        if pending and soft_deadline_decision(
+                len(done_futs), len(models), a.min_panel) == "proceed":
+            for fut in pending:
+                i, m = futs[fut]
+                panel_stop[(i, m)].set()
+                excluded.add((i, m))
+                log("[%d/%d] %s excluded at soft deadline (%.0fs, %d/%d in)"
+                    % (i + 1, len(models), m, PANEL_SOFT_DEADLINE_SECS,
+                       len(done_futs), len(models)))
+                fut.cancel()
+        else:
+            # v0.19: a timed-out panelist gets one retry at 2x timeout
+            # instead of an instant fail (2026-11-28: grok-4.7 needed
+            # >330s on a 22KB review; the v0.18 retry only covers fast
+            # failures, never timeouts -- the executor kill sits
+            # outside panel_call). v0.20: the retry is ONLY for panels
+            # that were streaming productively when the deadline hit;
+            # a stuck panel goes to the same-tier backup pool instead
+            # (see phase 1b). A panel_call that returned a timeout
+            # failure on its own (stream total deadline) with chunks
+            # already arrived counts as productive too.
+            if pending:
+                done_futs, pending = cf.wait(
+                    futs, timeout=panel_timeout - PANEL_SOFT_DEADLINE_SECS,
+                    return_when=cf.ALL_COMPLETED)
+            retry_results = {}
+            retry_targets = []
+            for fut in pending:
+                i, m = futs[fut]
+                prog = panel_progress.get((i, m)) or {}
+                if prog.get("productive"):
+                    retry_targets.append((i, m))
+                else:
+                    log("[%d/%d] %s timeout (%.0fs), not streaming -- "
+                        "backup instead"
+                        % (i + 1, len(models), m, panel_timeout))
+            for fut in done_futs:
+                i, m = futs[fut]
+                try:
+                    _idx, _model, r0 = fut.result(timeout=0)
+                except Exception:
+                    continue
+                if (r0.get("error")
+                        and "timeout" in (r0.get("error") or "").lower()
+                        and r0.get("productive")):
+                    retry_targets.append((i, m))
+            if retry_targets:
+                log("panel timeout: retrying %d model(s) once at %.0fs"
+                    % (len(retry_targets), retry_timeout))
+                with cf.ThreadPoolExecutor(
+                        max_workers=len(retry_targets)) as ex2:
+                    rfuts = {ex2.submit(run_one, i, m, retry_timeout): (i, m)
+                             for (i, m) in retry_targets}
+                    rdone, rpending = cf.wait(
+                        rfuts, timeout=retry_timeout + 30,
+                        return_when=cf.ALL_COMPLETED)
+                    for fut in rpending:
+                        i, m = rfuts[fut]
+                        log("[%d/%d] %s retry timeout (%.0fs), marked failed"
+                            % (i + 1, len(models), m, retry_timeout + 30))
+                        fut.cancel()
+                        retry_results[(i, m)] = None
+                    for fut in rdone:
+                        i, m = rfuts[fut]
+                        try:
+                            retry_results[(i, m)] = fut.result(timeout=0)
+                        except Exception as exc:
+                            retry_results[(i, m)] = {
+                                "text": "", "cost": 0.0,
+                                "error": "worker: %s" % exc, "elapsed": 0}
+                retried = set(retry_targets)
         for fut in pending:
             i, m = futs[fut]
-            log("[%d/%d] %s timeout (%.0fs), marked failed" % (i + 1, len(models), m,
-                                                     panel_timeout))
+            if (i, m) not in excluded and retry_results.get((i, m)) is None:
+                log("[%d/%d] %s timeout (%.0fs), marked failed" % (i + 1, len(models), m,
+                                                         panel_timeout))
             fut.cancel()
         done = 0
         for fut in futs:
             i, m = futs[fut]
-            if fut in pending:
+            if (i, m) in excluded:
                 answers.append({"model": m, "text": "", "ok": False,
-                                "error": "timeout", "truncated": False,
-                                "finish_reason": None, "usage": {},
-                                "elapsed": panel_timeout, "cost": 0.0})
+                                "error": "soft-deadline",
+                                "truncated": False, "finish_reason": None,
+                                "usage": {}, "elapsed": None, "cost": 0.0,
+                                **panel_entry_instrumentation(
+                                    {"excluded": True})})
                 done += 1
                 continue
-            try:
-                idx, model, r = fut.result(timeout=0)
-            except Exception as exc:
-                model = m
-                r = {"text": "", "cost": 0.0,
-                     "error": "worker: %s" % exc, "elapsed": 0}
+            if fut in pending:
+                rr = retry_results.get((i, m))
+                if rr is None:
+                    # first attempt timed out and the 2x retry did too
+                    # (or the panel was not streaming, so no retry ran)
+                    answers.append({"model": m, "text": "", "ok": False,
+                                    "error": "timeout", "truncated": False,
+                                    "finish_reason": None, "usage": {},
+                                    "elapsed": (panel_timeout + retry_timeout
+                                                + 30 if (i, m) in retried
+                                                else panel_timeout),
+                                    "cost": 0.0,
+                                    **panel_entry_instrumentation(
+                                        {"timeout_failure": True})})
+                    done += 1
+                    continue
+                idx, model, r = _normalize_retry_result(rr, i, m)
+            else:
+                try:
+                    idx, model, r = fut.result(timeout=0)
+                except Exception as exc:
+                    model = m
+                    r = {"text": "", "cost": 0.0,
+                         "error": "worker: %s" % exc, "elapsed": 0}
             done += 1
             spent += r["cost"]
             # v0.4: runtime budget circuit breaker
@@ -1019,20 +1290,27 @@ def main():
                                 "finish_reason": r.get("finish_reason"),
                                 "usage": r.get("usage") or {},
                                 "elapsed": r.get("elapsed"),
-                                "cost": r.get("cost", 0.0)})
+                                "cost": r.get("cost", 0.0),
+                                **panel_entry_instrumentation(r)})
             else:
                 ntok = (r["usage"] or {}).get("total_tokens", "?")
                 trunc = " [truncated]" if r["truncated"] else ""
-                log("[%d/%d] %s ok (%.1fs, %s tokens, $%.4f)%s"
+                extra = ""
+                if r.get("reasoning_tokens") is not None:
+                    extra = (" reasoning=%s visible=%s"
+                             % (r.get("reasoning_tokens"),
+                                r.get("visible_tokens")))
+                log("[%d/%d] %s ok (%.1fs, %s tokens, $%.4f)%s%s"
                     % (done, len(models), model, r["elapsed"], ntok,
-                       r["cost"], trunc))
+                       r["cost"], trunc, extra))
                 answers.append({"model": model, "text": r["text"],
                                 "ok": True, "error": None,
                                 "truncated": r["truncated"],
                                 "finish_reason": r.get("finish_reason"),
                                 "usage": r.get("usage") or {},
                                 "elapsed": r.get("elapsed"),
-                                "cost": r.get("cost", 0.0)})
+                                "cost": r.get("cost", 0.0),
+                                **panel_entry_instrumentation(r)})
     answers.sort(key=lambda x: models.index(x["model"]))
     ok_answers = [x for x in answers if x["ok"]]
     phase1_elapsed = time.time() - t_start
@@ -1069,67 +1347,93 @@ def main():
     if spent > a.budget:
         log("budget $%.2f exceeded after panel -- aborting" % a.budget)
         raise SystemExit(3)
-    # v0.5: if panel fell below min, try remaining backups
-    if len(ok_answers) < a.min_panel and backups:
-        need = a.min_panel - len(ok_answers)
-        log("panel %d < min %d, trying %d backups"
-            % (len(ok_answers), a.min_panel, min(need, len(backups))))
-        b_models, bhc, bhc_details = health_check(backups[:need], key)
-        spent += bhc
-        runlog.add_health_check("phase1b-backup", bhc_details)
-        backups = backups[need:]
-        if b_models:
-            # run backups through phase 1
-            with cf.ThreadPoolExecutor(max_workers=len(b_models)) as ex2:
-                bfuts = {}
-                for bm in b_models:
-                    prompt = build_panel_prompt(a.question, ctx_data)
-                    if a.pr_diff and diff:
-                        prompt = ("=== PR DIFF ===\n%s\n=== END ===\n\n%s"
-                                  % (diff, prompt))
-                    bfuts[ex2.submit(panel_call, bm,
-                                     ([{"role": "system", "content": panel_system}]
-                                      if panel_system else []) +
-                                     [{"role": "user", "content": prompt}],
-                                     a.max_tokens, a.temperature,
-                                     a.panel_timeout, key)] = bm
-                for fut in cf.as_completed(bfuts):
-                    bm = bfuts[fut]
-                    try:
-                        r = fut.result()
-                    except Exception as e:
-                        log("backup %s exception: %s" % (bm, e))
-                        runlog.add_backup({"model": bm, "text": "",
-                                           "ok": False,
-                                           "error": "worker: %s" % e,
-                                           "finish_reason": None,
-                                           "truncated": False, "usage": {},
-                                           "elapsed": None, "cost": 0.0})
-                        continue
-                    spent += r["cost"]
-                    if r["error"] or not r["text"]:
-                        log("backup %s failed (%s)"
-                            % (bm, r["error"] or "empty"))
-                        runlog.add_backup({"model": bm, "text": "",
-                                           "ok": False,
-                                           "error": r["error"] or "empty",
-                                           "finish_reason":
-                                               r.get("finish_reason"),
-                                           "truncated": False,
-                                           "usage": r.get("usage") or {},
-                                           "elapsed": r.get("elapsed"),
-                                           "cost": r.get("cost", 0.0)})
-                        continue
-                    entry = {"model": bm, "text": r["text"],
-                             "ok": True, "error": None,
-                             "truncated": r["truncated"],
-                             "finish_reason": r.get("finish_reason"),
-                             "usage": r.get("usage") or {},
-                             "elapsed": r.get("elapsed"),
-                             "cost": r.get("cost", 0.0)}
-                    ok_answers.append(entry)
-                    runlog.add_backup(entry)
-                    log("backup %s promoted to panel" % bm)
+    # v0.20: fill failed slots from the same-tier backup pool, one
+    # backup attempt per slot. A length failure is never retried on
+    # the same model and a non-productive timeout is not retried
+    # either (see panel_call); the backup is what completes the work.
+    # This also covers the old below-min case: a failed slot is what
+    # makes the panel short. Runs serially, one slot at a time -- the
+    # slot count is at most the panel size, and a serial round keeps
+    # the health-check-then-run pairing legible.
+    failed_slots = slots_needing_backup(answers)
+    if failed_slots and backups:
+        log("panel %d failed slot(s) (%s), trying backups"
+            % (len(failed_slots),
+               ", ".join("%s:%s" % (x["model"],
+                                   x.get("finish_reason") or x.get("error"))
+                         for x in failed_slots)))
+        for slot in failed_slots:
+            if not backups:
+                break
+            bm = None
+            while backups:
+                cand = backups.pop(0)
+                b_models, bhc, bhc_details = health_check([cand], key)
+                spent += bhc
+                runlog.add_health_check("phase1b-backup", bhc_details)
+                if b_models:
+                    bm = cand
+                    break
+                log("backup %s failed health check" % cand)
+                runlog.add_backup({"model": cand, "text": "",
+                                   "ok": False,
+                                   "error": "health-check failed",
+                                   "finish_reason": None,
+                                   "truncated": False, "usage": {},
+                                   "elapsed": None, "cost": 0.0,
+                                   "replaces": slot["model"]})
+            if bm is None:
+                break
+            prompt = build_panel_prompt(a.question, ctx_data)
+            if a.pr_diff and diff:
+                prompt = ("=== PR DIFF ===\n%s\n=== END ===\n\n%s"
+                          % (diff, prompt))
+            try:
+                r = panel_call(bm,
+                               ([{"role": "system", "content": panel_system}]
+                                if panel_system else []) +
+                               [{"role": "user", "content": prompt}],
+                               a.max_tokens, a.temperature,
+                               a.panel_timeout, key)
+            except Exception as e:
+                log("backup %s exception: %s" % (bm, e))
+                runlog.add_backup({"model": bm, "text": "",
+                                   "ok": False,
+                                   "error": "worker: %s" % e,
+                                   "finish_reason": None,
+                                   "truncated": False, "usage": {},
+                                   "elapsed": None, "cost": 0.0,
+                                   "replaces": slot["model"]})
+                continue
+            spent += r["cost"]
+            if r["error"] or not r["text"]:
+                log("backup %s failed (%s)"
+                    % (bm, r["error"] or "empty"))
+                runlog.add_backup({"model": bm, "text": "",
+                                   "ok": False,
+                                   "error": r["error"] or "empty",
+                                   "finish_reason":
+                                       r.get("finish_reason"),
+                                   "truncated": False,
+                                   "usage": r.get("usage") or {},
+                                   "elapsed": r.get("elapsed"),
+                                   "cost": r.get("cost", 0.0),
+                                   "replaces": slot["model"],
+                                   **panel_entry_instrumentation(r)})
+                continue
+            entry = {"model": bm, "text": r["text"],
+                     "ok": True, "error": None,
+                     "truncated": r["truncated"],
+                     "finish_reason": r.get("finish_reason"),
+                     "usage": r.get("usage") or {},
+                     "elapsed": r.get("elapsed"),
+                     "cost": r.get("cost", 0.0),
+                     "replaces": slot["model"],
+                     **panel_entry_instrumentation(r)}
+            ok_answers.append(entry)
+            runlog.add_backup(entry)
+            log("backup %s promoted to panel (replaces %s)"
+                % (bm, slot["model"]))
     if not ok_answers:
         log("fail-closed: no usable answer from panel -- refusing to synthesize")
         raise SystemExit(2)
@@ -1275,8 +1579,17 @@ def main():
     judge_stat = ("failed (human verdict path)" if judge is None else
                   "ok (repaired)"
                   if any(judge_results[jm][2] for jm in judges) else "ok")
-    completeness_main = ("completeness: panel %d/%d · judge %s · %s"
-                         % (len(ok_answers), len(models), judge_stat,
+    # v0.20: excluded panels are declared here, not just in the log --
+    # a 2/3 verdict must say which panel was left out and why.
+    excluded_note = ""
+    if excluded:
+        excluded_note = (" · %d excluded (%s)"
+                         % (len(excluded),
+                            ", ".join("%s: soft-deadline" % m
+                                      for _, m in sorted(excluded))))
+    completeness_main = ("completeness: panel %d/%d%s · judge %s · %s"
+                         % (len(ok_answers), len(models), excluded_note,
+                            judge_stat,
                             gate_note or "winner answer intact"))
     log(completeness_main)
     print(completeness_main)

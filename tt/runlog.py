@@ -38,6 +38,8 @@ import sys
 import time
 from datetime import datetime, timezone
 
+from .util import usage_tokens
+
 RETENTION_DAYS = 90
 
 FILENAME_RE = re.compile(r"^thinktank-\d{8}T\d{6}Z-[0-9a-f]{8}\.json$")
@@ -150,9 +152,11 @@ class RunLog:
 
     def add_health_check(self, phase, details):
         """details: list of {model, ok, error, finish_reason, elapsed, cost,
-        attempts}. attempts (v0.18) shows whether the retry saved the
+        attempts, tokens}. attempts (v0.18) shows whether the retry saved the
         model, so a retried-then-ok model is distinguishable from a
-        first-try-ok one in post-mortems."""
+        first-try-ok one in post-mortems. tokens (v0.19) shows which rung
+        of the health-check token ladder the model passed on, so a
+        length-escalation is distinguishable from a plain transient retry."""
         self.data["health_checks"].append({
             "phase": phase,
             "models": [{
@@ -163,14 +167,29 @@ class RunLog:
                 "elapsed": d.get("elapsed"),
                 "cost": d.get("cost"),
                 "attempts": d.get("attempts", 1),
+                "tokens": d.get("tokens"),
             } for d in details],
         })
 
     def add_panel(self, entries):
         """entries: panel answer dicts (model, ok, error, finish_reason,
-        truncated, usage, elapsed, cost, text length)."""
+        truncated, usage, elapsed, cost, text length) plus the v0.20
+        instrumentation: send/first-byte/last-chunk timestamps,
+        reasoning + visible token counts (from the usage details, not
+        the top-level key -- OpenRouter nests them), error_type, the
+        effort + caps actually sent, stream/productive flags, and
+        whether the panel was excluded at the soft deadline. Without
+        these fields the next timeout cannot be attributed to a
+        reasoning-cap starvation, a provider stall, or a long visible
+        answer (2026-11-28 research)."""
         for e in entries:
             usage = e.get("usage") or {}
+            rt, vis = usage_tokens(usage)
+            if e.get("reasoning_tokens") is not None:
+                rt = e.get("reasoning_tokens")
+            if e.get("visible_tokens") is not None:
+                vis = e.get("visible_tokens")
+            sent = e.get("reasoning_sent") or {}
             self.data["panel"].append({
                 "model": e.get("model"),
                 "ok": bool(e.get("ok")),
@@ -179,26 +198,67 @@ class RunLog:
                 "truncated": bool(e.get("truncated")),
                 "prompt_tokens": usage.get("prompt_tokens"),
                 "completion_tokens": usage.get("completion_tokens"),
-                "reasoning_tokens": usage.get("reasoning_tokens"),
+                "reasoning_tokens": rt,
+                "visible_tokens": vis,
                 "total_tokens": usage.get("total_tokens"),
                 "cost": e.get("cost"),
                 "elapsed": e.get("elapsed"),
                 "text_length": len(e.get("text") or ""),
+                "send_ts": e.get("send_ts"),
+                "first_byte_ts": e.get("first_byte_ts"),
+                "last_chunk_ts": e.get("last_chunk_ts"),
+                "error_type": e.get("error_type"),
+                # Phase entries carry the flattened keys from
+                # panel_entry_instrumentation (effort /
+                # reasoning_max_tokens / verbosity); a raw result dict
+                # carries reasoning_sent instead. Prefer the flattened
+                # keys -- reading reasoning_sent alone drops the effort
+                # for every streamed panel (live probe 2026-11-28:
+                # deepseek recorded effort=None after an effort-only
+                # retry that had actually sent effort=high).
+                "effort": e.get("effort", sent.get("effort")),
+                "reasoning_max_tokens": e.get(
+                    "reasoning_max_tokens", sent.get("max_tokens")),
+                "verbosity": e.get("verbosity",
+                                   e.get("verbosity_sent")),
+                "completion_cap": e.get("completion_cap"),
+                "streamed": bool(e.get("streamed")),
+                "productive": bool(e.get("productive")),
+                "timeout_failure": bool(e.get("timeout_failure")),
+                "excluded": bool(e.get("excluded")),
             })
 
     def add_backup(self, entry):
-        """One backup attempt (same shape as a panel entry, plus outcome)."""
+        """One backup attempt (same shape as a panel entry, plus outcome
+        and which failed model it replaces, plus the v0.20
+        instrumentation fields -- see add_panel)."""
         usage = entry.get("usage") or {}
+        rt, vis = usage_tokens(usage)
+        if entry.get("reasoning_tokens") is not None:
+            rt = entry.get("reasoning_tokens")
+        if entry.get("visible_tokens") is not None:
+            vis = entry.get("visible_tokens")
+        sent = entry.get("reasoning_sent") or {}
         self.data["backups"].append({
             "model": entry.get("model"),
             "promoted": bool(entry.get("ok")),
+            "replaces": entry.get("replaces"),
             "error": _summarize(entry.get("error")),
             "finish_reason": entry.get("finish_reason") or None,
             "truncated": bool(entry.get("truncated")),
             "total_tokens": usage.get("total_tokens"),
+            "reasoning_tokens": rt,
+            "visible_tokens": vis,
             "cost": entry.get("cost"),
             "elapsed": entry.get("elapsed"),
             "text_length": len(entry.get("text") or ""),
+            "error_type": entry.get("error_type"),
+            # Same flattened-keys rule as add_panel (see there).
+            "effort": entry.get("effort", sent.get("effort")),
+            "reasoning_max_tokens": entry.get(
+                "reasoning_max_tokens", sent.get("max_tokens")),
+            "streamed": bool(entry.get("streamed")),
+            "productive": bool(entry.get("productive")),
         })
 
     def set_judge(self, per_model, dual_ok, dual_reason, entropy):

@@ -70,6 +70,11 @@ KNOWN_PRICES = {
     "minimax/minimax-m3.1-flash": {"input": 0.15, "output": 0.60},
     # Cheap-tier judge (price from docs/model-profiles.md).
     "openai/gpt-5-mini": {"input": 0.25, "output": 2.00},
+    # 2026-11-28: standard-tier panelist (fresh OpenRouter catalog price;
+    # the Nov monthly QA re-run swaps it in for gpt-5). A preset model
+    # missing from this table fail-closes the estimate for any run that
+    # names it without --prices.
+    "deepseek/deepseek-v4-pro": {"input": 0.89, "output": 1.5069},
 }
 
 
@@ -83,7 +88,25 @@ KNOWN_PRICES = {
 # to need more than the 10000 default. Floors only raise the cap,
 # never lower it: max_tokens is a ceiling, not usage (2026-10-11
 # rule). First substring match wins.
-TOKEN_FLOORS = []
+# v0.20 (2026-11-28): reasoning families share the completion cap with
+# chain-of-thought, so the plain 10k default starves them on long
+# reviews -- gemini-3.1-pro-preview needed 9,355 completion tokens to
+# finish the Nov monthly QA, grok-4.7 timed out past 330s, and the
+# minimax retry died on length. The floor is now 25,000: OpenAI
+# recommends reserving >=25k tokens for reasoning + outputs, and
+# Stone's rule is to complete the work first, never starve the model
+# to save money -- a failed run wastes the whole call's tokens.
+# The visible answer is protected separately by the reasoning ceiling
+# (tt/transport.py VISIBLE_RESERVE_TOKENS), so the bigger floor buys
+# thinking headroom, not a bigger visible answer. A floor raises the
+# ceiling, never the usage (see the 2026-10-11 rule above).
+TOKEN_FLOORS = [
+    ("gpt-5", 25000),
+    ("grok-4", 25000),
+    ("gemini-3.1-pro", 25000),
+    ("deepseek-v4", 25000),
+    ("minimax-m3", 25000),
+]
 
 
 def effective_max_tokens(model, requested):
@@ -149,7 +172,10 @@ def worst_case_cost(models, judge_models, synth_model, question, max_tokens,
     for m in models:
         pi, po = per1m[m]
         cap = effective_max_tokens(m, max_tokens)
-        # first attempt + one retry at double tokens
+        # v0.20: first attempt + one 2x-timeout retry + one same-tier
+        # backup attempt per slot (the v0.18 double-token retry is
+        # gone -- a length failure goes to backup, not a same-model
+        # re-run). Same 3x total as before, different composition.
         total += q_tok / 1e6 * pi + 3 * cap / 1e6 * po
     # judge prompt carries all answers at worst-case length
     # (each answer up to its effective cap, retry doubling included)
@@ -168,9 +194,10 @@ def worst_case_cost(models, judge_models, synth_model, question, max_tokens,
 def completion_cap(models, judge_models, synth_model, max_tokens,
                    n_critics=0):
     """Worst-case completion-token cap for the estimate printout, using
-    the same ceilings as worst_case_cost: panel first attempt + one
-    double-token retry, judges with repair-retry x2, synth floor, plus
-    red-team critics/adjudicator when present."""
+    the same ceilings as worst_case_cost: panel first attempt + 2x
+    retry + backup (v0.20 composition; still 3x the effective cap),
+    judges with repair-retry x2, synth floor, plus red-team
+    critics/adjudicator when present."""
     total = 0
     for m in models:
         total += 3 * effective_max_tokens(m, max_tokens)
