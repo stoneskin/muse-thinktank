@@ -180,5 +180,93 @@ class TestPruneLogs(unittest.TestCase):
             self.assertTrue(os.path.exists(tmp))
 
 
+    def test_panel_instrumentation_fields_recorded(self):
+        # v0.20: per-panel timing/token/effort fields, so the next
+        # timeout can be attributed. reasoning_tokens comes from the
+        # nested completion_tokens_details, not the top-level key.
+        # Entries arrive in the phase shape: flattened keys from
+        # panel_entry_instrumentation (effort / reasoning_max_tokens /
+        # verbosity), NOT a nested reasoning_sent -- a test that passes
+        # reasoning_sent instead would pass while live panels record
+        # effort=None (caught by the live probe 2026-11-28).
+        with tempfile.TemporaryDirectory() as d:
+            rl = _mklog(d)
+            rl.add_panel([{
+                "model": "openai/gpt-5", "text": "answer", "ok": True,
+                "error": None, "finish_reason": "stop", "truncated": False,
+                "usage": {"prompt_tokens": 5000, "completion_tokens": 8000,
+                          "total_tokens": 13000,
+                          "completion_tokens_details":
+                              {"reasoning_tokens": 6000}},
+                "elapsed": 45.0, "cost": 0.1,
+                "send_ts": 1000.0, "first_byte_ts": 1040.0,
+                "last_chunk_ts": 1045.0, "error_type": None,
+                "effort": "medium", "reasoning_max_tokens": 20000,
+                "verbosity": "low", "completion_cap": 25000,
+                "streamed": True, "productive": True,
+                "timeout_failure": False, "excluded": False}])
+            rl.add_panel([{
+                "model": "x-ai/grok-4.7", "text": "", "ok": False,
+                "error": "soft-deadline", "finish_reason": None,
+                "truncated": False, "usage": {}, "elapsed": None,
+                "cost": 0.0, "excluded": True}])
+            rl.add_backup({
+                "model": "deepseek/deepseek-v4-pro", "text": "backup",
+                "ok": True, "error": None, "finish_reason": "stop",
+                "truncated": False,
+                "usage": {"total_tokens": 5000},
+                "elapsed": 30.0, "cost": 0.05, "replaces": "x-ai/grok-4.7",
+                "reasoning_tokens": 3000, "visible_tokens": 1500,
+                "error_type": None,
+                "effort": "high", "reasoning_max_tokens": None,
+                "streamed": True, "productive": True})
+            path = rl.write()
+            data = json.load(open(path))
+            ok = data["panel"][0]
+            self.assertEqual(ok["reasoning_tokens"], 6000)
+            self.assertEqual(ok["visible_tokens"], 2000)
+            self.assertEqual(ok["send_ts"], 1000.0)
+            self.assertEqual(ok["first_byte_ts"], 1040.0)
+            self.assertEqual(ok["last_chunk_ts"], 1045.0)
+            self.assertEqual(ok["effort"], "medium")
+            self.assertEqual(ok["reasoning_max_tokens"], 20000)
+            self.assertEqual(ok["verbosity"], "low")
+            self.assertEqual(ok["completion_cap"], 25000)
+            self.assertTrue(ok["streamed"])
+            self.assertTrue(ok["productive"])
+            self.assertFalse(ok["timeout_failure"])
+            self.assertFalse(ok["excluded"])
+            self.assertTrue(data["panel"][1]["excluded"])
+            self.assertEqual(data["panel"][1]["error"], "soft-deadline")
+            bk = data["backups"][0]
+            self.assertTrue(bk["promoted"])
+            self.assertEqual(bk["replaces"], "x-ai/grok-4.7")
+            self.assertEqual(bk["reasoning_tokens"], 3000)
+            self.assertEqual(bk["visible_tokens"], 1500)
+            self.assertEqual(bk["effort"], "high")
+
+    def test_panel_falls_back_to_reasoning_sent_shape(self):
+        # A raw result dict (reasoning_sent, no flattened keys) still
+        # records its effort -- the fallback path in add_panel.
+        with tempfile.TemporaryDirectory() as d:
+            rl = _mklog(d)
+            rl.add_panel([{
+                "model": "openai/gpt-5", "text": "answer", "ok": True,
+                "error": None, "finish_reason": "stop", "truncated": False,
+                "usage": {"completion_tokens": 8000,
+                          "completion_tokens_details":
+                              {"reasoning_tokens": 6000}},
+                "elapsed": 45.0, "cost": 0.1,
+                "reasoning_sent": {"effort": "medium",
+                                   "max_tokens": 20000},
+                "verbosity_sent": "low", "completion_cap": 25000,
+                "streamed": True, "productive": True}])
+            data = json.load(open(rl.write()))
+            ok = data["panel"][0]
+            self.assertEqual(ok["effort"], "medium")
+            self.assertEqual(ok["reasoning_max_tokens"], 20000)
+            self.assertEqual(ok["verbosity"], "low")
+
+
 if __name__ == "__main__":
     unittest.main()
