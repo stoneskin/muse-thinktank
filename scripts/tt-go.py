@@ -35,6 +35,11 @@ def main():
         sys.exit(2)
 
     # Step 1: always print estimate first
+    # (unless the user only wants the estimate — then stop here)
+    if "--estimate" in args:
+        r = subprocess.run([sys.executable, THINKTANK] + args)
+        sys.exit(r.returncode)
+
     est = subprocess.run(
         [sys.executable, THINKTANK] + args + ["--estimate"],
         capture_output=True, text=True,

@@ -3,7 +3,9 @@
 Effort is pinned at each model's DEFAULT (verified live from OpenRouter
 GET /api/v1/models 2026-11-28), never lowered to save money; the
 reasoning ceiling leaves VISIBLE_RESERVE_TOKENS for the visible answer.
-Stdlib unittest only, no network.
+One exception: grok-4 is pinned to medium, below its default high,
+because high is too slow sometimes (Stone 2026-11-28, completion
+decision, not cost). Stdlib unittest only, no network.
 """
 
 import os
@@ -21,7 +23,15 @@ class TestReasoningEffortTable(unittest.TestCase):
         self.assertEqual(reasoning_params("openai/gpt-5", 25000)[0],
                          "medium")
         self.assertEqual(reasoning_params("x-ai/grok-4.7", 25000)[0],
-                         "high")
+                         "medium")
+
+    def test_grok_pinned_to_medium_not_default_high(self):
+        # Deliberate exception (Stone 2026-11-28): grok-4's OpenRouter
+        # default is high, but high is too slow sometimes -- grok-4.7
+        # hit 330s timeouts in the 11/26 and 11/28 monthly-QA runs.
+        # Medium is a completion decision, not a cost decision.
+        self.assertEqual(reasoning_params("x-ai/grok-4.7", 25000)[0],
+                         "medium")
         self.assertEqual(
             reasoning_params("google/gemini-3.1-pro-preview", 25000)[0],
             "medium")
