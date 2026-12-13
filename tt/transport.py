@@ -22,12 +22,16 @@ PR_DIFF_CAP = 12000  # max chars of PR diff injected into prompt
 # pinned explicitly so a router default change cannot silently starve
 # the visible answer. NEVER lowered to save money (Stone 2026-11-28:
 # complete the work first; a failed run wastes the whole call's tokens).
+# One deliberate exception: grok-4 is pinned to medium, NOT its
+# OpenRouter default high -- high is too slow sometimes (grok-4.7 hit
+# 330s timeouts in the 11/26 and 11/28 monthly-QA runs). Stone
+# 2026-11-28: this is a completion decision, not a cost decision.
 # deepseek-v4 only supports xhigh/high/none -- "medium" is INVALID for
 # it and must never be sent. minimax-m3 has no effort support at all.
 # First substring match wins (same rule as TOKEN_FLOORS).
 REASONING_EFFORT = [
     ("gpt-5", "medium"),
-    ("grok-4", "high"),
+    ("grok-4", "medium"),
     ("gemini-3.1-pro", "medium"),
     ("deepseek-v4", "high"),
 ]

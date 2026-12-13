@@ -11,7 +11,7 @@
 | cohere/north-mini-code:free | 7 | 14.25 | 14.5 | 【已下架 2026-11-21：OpenRouter 模型列表里已无 cohere north 模型】代码专长，demo A3 质量最高；**股票 S3 直接拒答（合规过滤）——不进股票阵容**；长 prompt 偶发空返回；health ping 必须 ≥50 tokens；v3.1 量化 14.5 |
 | dots-studio/dots-3-note-preview:free | 14 | 14.25 | 15.5 | 【已下架 2026-11-21：OpenRouter 模型列表里已无 dots-studio 模型】话痨，800 token 被截断；P2 找到 CACHE 无过期（全场仅 3 家）——免费阵容里代码最稳；股票有"卖出一半=零风险"心理会计小瑕疵；**v3.1 免费档量化最高 15.5** |
 | poolside/laguna-xs-2.1:free | 10 | 10 | 5.0 | 【已下架 2026-11-14：OpenRouter 模型列表里已无 poolside 模型】S2/P2 撞 429；能跑通时是好的免费代码备选，作轮换；v3 S4 后连续 429 出局 |
-| recursive/flint-v1.0:free | — | — | 7.5 | 2026-10-22 新评（v3.1）：40B MoE coding 模型；S4/S5 脚本正确但不给数值（S5 明言"不能替你编数值"，诚实加分）；S6/S7 长题推理烧光 7000 token 空返回熔断——长任务不可靠，只宜短代码题备选 |
+| recursive/flint-v1.0:free | — | — | 7.5 | 【已下架 2026-12-05：OpenRouter 模型列表里已无 flint-v1.0:free，现有 flint-v1.1:free】2026-10-22 新评（v3.1）：40B MoE coding 模型；S4/S5 脚本正确但不给数值（S5 明言"不能替你编数值"，诚实加分）；S6/S7 长题推理烧光 7000 token 空返回熔断——长任务不可靠，只宜短代码题备选 |
 | nvidia/nemotron-3.5-lightning:free | 3 | — | 只输出思考过程、2000 token 写不完结论；不适合要干净结论的任务 |
 | nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free | — | — | 推理模型；judge 任务时吐英文思考过程、指令跟随弱 |
 | google/gemma-4-31b-it:free | — | — | 共享池 429 限流两次，可靠性存疑 |
@@ -49,7 +49,7 @@
 | google/gemini-3.1-pro-preview | $2 / $12 | 15 | 13.75 | P1/P2 在 5000 token 下被截断，8000 才完整；pro 档比 flash 强一档 |
 | openai/gpt-5.4 | $2.5 / $15 | 15 | 13.75 | 比 gpt-5 新，但没拉开差距 |
 | anthropic/claude-fable-5.1 | $10 / $50 | 15 | 13.75 | P2 主动论证"可变默认参数不算 bug"（有主见）；P3 权衡表全场最密。贵但强 |
-| stepfun/step-5-preview | $1 / $2.7 | 15 | 8.75 | P1 三次空返回按规矩停；P2 3.75，P3 5/5 |
+| stepfun/step-5-preview | $1 / $2.7 | 15 | 8.75 | 【已下架 2026-12-05：OpenRouter 模型列表里已无 step-5-preview，现有 step-5（GA 版）】P1 三次空返回按规矩停；P2 3.75，P3 5/5 |
 | z-ai/glm-5.3-prime | $2.8 / $8.8 | 15 | 11.5 | 重度 reasoning，8000 token 才出完整答案；P2 5 分，P3 截断；触发单模型 $0.50 熔断 |
 | qwen/qwen3.8-max-prime | $4 / $12 | 14 | 8.25 | 重度 reasoning，单题 $0.12；P1 四次全空不再追。token 太贵不实用 |
 
